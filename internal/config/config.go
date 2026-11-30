@@ -137,7 +137,7 @@ func duplicateNames(conns []ConnectionEntry) []error {
 			continue
 		}
 		if j, ok := first[conn.Name]; ok {
-			problems = append(problems, fmt.Errorf("config: connections[%d] (%s): name already used by connections[%d]; only one of them would be connected", i, conn.Name, j))
+			problems = append(problems, fmt.Errorf("config: connections[%d] (%s): name already used by connections[%d]; serve would keep only one of them", i, conn.Name, j))
 			continue
 		}
 		first[conn.Name] = i
