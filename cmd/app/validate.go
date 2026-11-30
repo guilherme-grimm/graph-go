@@ -96,6 +96,7 @@ func runConnectProbe(cmd *cobra.Command, configPath string, timeout time.Duratio
 		}
 		defer logger.Sync() //nolint:errcheck // stderr sync may fail on some TTYs
 	}
+	logging.RouteLibraries(logger)
 
 	failed, err := server.ProbeConnections(cfg, logger, catalog.Default(), cmd.ErrOrStderr(), timeout)
 	if err != nil {

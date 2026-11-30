@@ -57,6 +57,7 @@ func runMCP(ctx context.Context, configPath, logLevel, logFormat string, maxByte
 		return err
 	}
 	defer logger.Sync() //nolint:errcheck // stderr sync may fail on some TTYs
+	logging.RouteLibraries(logger)
 
 	cfg, err := config.Load(configPath)
 	if err != nil {
