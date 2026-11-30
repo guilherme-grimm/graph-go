@@ -79,11 +79,17 @@ func (s *klogSink) WithName(name string) logr.LogSink {
 }
 
 // with appends kv to the sink's values in a new slice. An odd-length list
-// gets a "(MISSING)" value, as klog itself does, since zap would otherwise
-// log a separate error for the dangling key.
+// gets a "(MISSING)" value, as klog itself does, and non-string keys are
+// stringified, since zap would otherwise log a separate error for either.
 func (s *klogSink) with(kv []any) []any {
 	out := make([]any, 0, len(s.kv)+len(kv)+1)
-	out = append(append(out, s.kv...), kv...)
+	out = append(out, s.kv...)
+	for i, v := range kv {
+		if _, ok := v.(string); i%2 == 0 && !ok {
+			v = fmt.Sprint(v)
+		}
+		out = append(out, v)
+	}
 	if len(kv)%2 == 1 {
 		out = append(out, "(MISSING)")
 	}

@@ -19,7 +19,8 @@ import (
 func observed(t *testing.T) *observer.ObservedLogs {
 	t.Helper()
 	core, logs := observer.New(zapcore.DebugLevel)
-	RouteLibraries(zap.New(core).Sugar())
+	// AddCaller, as logging.New's config does, so dropping it is observable.
+	RouteLibraries(zap.New(core, zap.AddCaller()).Sugar())
 	t.Cleanup(klog.ClearLogger)
 	return logs
 }
@@ -75,17 +76,19 @@ func TestRouteLibrariesMySQL(t *testing.T) {
 func TestRouteLibrariesKlogEdgeCases(t *testing.T) {
 	logs := observed(t)
 
-	klog.InfoS("dangling key", "k") // odd-length list
-	klog.Error("plain error")       // klog passes a nil error
+	klog.InfoS("dangling key", "k")  // odd-length list
+	klog.InfoS("number key", 1, "v") // non-string key
+	klog.Error("plain error")        // klog passes a nil error
 	klog.Background().WithValues("a", 1).WithName("x").Info("scoped")
 	klog.Flush()
 
-	assert.Empty(t, logs.FilterMessage("Ignored key without a value.").All(), "no stray zap error for an odd list")
+	assert.Empty(t, logs.FilterLevelExact(zapcore.ErrorLevel).All(), "no stray zap error for odd lists or non-string keys")
 	got := logs.FilterLoggerName("client-go").All()
-	require.Len(t, got, 3)
+	require.Len(t, got, 4)
 	assert.Equal(t, "(MISSING)", got[0].ContextMap()["k"])
-	assert.Equal(t, zapcore.WarnLevel, got[1].Level)
-	assert.NotContains(t, got[1].ContextMap(), "err", "no err key for a nil error")
+	assert.Equal(t, "v", got[1].ContextMap()["1"])
+	assert.Equal(t, zapcore.WarnLevel, got[2].Level)
+	assert.NotContains(t, got[2].ContextMap(), "err", "no err key for a nil error")
 	scoped := logs.FilterMessage("scoped").All()
 	require.Len(t, scoped, 1)
 	assert.Equal(t, int64(1), scoped[0].ContextMap()["a"])
