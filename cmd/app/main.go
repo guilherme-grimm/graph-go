@@ -75,6 +75,7 @@ func runServe(configPath, logLevel, logFormat string) error {
 		return err
 	}
 	defer logger.Sync() //nolint:errcheck // stderr sync may fail on some TTYs
+	logging.RouteLibraries(logger)
 
 	logger.Infow("graph-go starting", "version", Version)
 

@@ -61,6 +61,7 @@ func runScan(configPath, logLevel, logFormat, format string, withHealth, pretty 
 		return err
 	}
 	defer logger.Sync() //nolint:errcheck // stderr sync may fail on some TTYs
+	logging.RouteLibraries(logger)
 
 	cfg, err := config.Load(configPath)
 	if err != nil {
