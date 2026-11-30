@@ -3,6 +3,7 @@ package docker
 import (
 	"bufio"
 	"context"
+	"fmt"
 	"io"
 	"net"
 	"net/netip"
@@ -32,6 +33,11 @@ type selfContext struct {
 	// Networks maps each network graph-go's container is attached to onto
 	// that network's gateway (the host, as seen from the container).
 	Networks map[string]netip.Addr
+	// ProxyHost is DOCKER_HOST's host name when it names a container on the
+	// daemon (a socket proxy) and graph-go's own container wasn't found:
+	// Networks are then the ones graph-go shares with it, re-derived on
+	// every pass.
+	ProxyHost string
 	// Foreign is true when graph-go runs in a container the daemon doesn't
 	// know, e.g. a docker:dind box or a CI job reaching a dind service over
 	// DOCKER_HOST. Gateways and shared networks don't apply then.
@@ -362,6 +368,7 @@ func detectSelf(ctx context.Context, cli *client.Client, logger *zap.SugaredLogg
 		if nets := daemonContainerNetworks(ctx, cli, host); len(nets) > 0 {
 			logger.Debugw("docker: DOCKER_HOST is a container on this daemon, sharing its networks", "host", host, "networks", sortedKeys(nets))
 			self.Networks = nets
+			self.ProxyHost = host
 			return self
 		}
 	}
@@ -382,9 +389,7 @@ func detectSelf(ctx context.Context, cli *client.Client, logger *zap.SugaredLogg
 // reaches it on, mapped onto their gateways. Both the name and the resolved
 // IP must match an endpoint: an IP alone could belong to a container inside
 // a remote dind whose subnet overlaps graph-go's. So an IP-literal
-// DOCKER_HOST pointing at a same-daemon proxy isn't recognised, and since
-// there's no own container to re-inspect, networks found this way aren't
-// refreshed after startup.
+// DOCKER_HOST pointing at a same-daemon proxy isn't recognised.
 func daemonContainerNetworks(ctx context.Context, cli *client.Client, host string) map[string]netip.Addr {
 	if host == "" {
 		return nil
@@ -511,7 +516,8 @@ func daemonLocation(daemonHost string) (host string, local bool) {
 
 // refreshSelf re-reads the networks graph-go's container is attached to, so
 // a `docker network connect` after startup is picked up on the next
-// discovery pass. On a foreign local daemon it re-reads graph-go's own
+// discovery pass. Behind a same-daemon proxy it re-derives the networks
+// shared with the proxy; on a foreign local daemon it re-reads graph-go's own
 // addresses instead. On error the given self is returned unchanged.
 func refreshSelf(ctx context.Context, cli *client.Client, self selfContext) (selfContext, error) {
 	if self.onForeignDaemon() && self.DaemonLocal {
@@ -520,6 +526,14 @@ func refreshSelf(ctx context.Context, cli *client.Client, self selfContext) (sel
 			return self, err
 		}
 		self.LocalAddrs = addrs
+		return self, nil
+	}
+	if self.ProxyHost != "" {
+		nets := daemonContainerNetworks(ctx, cli, self.ProxyHost)
+		if len(nets) == 0 {
+			return self, fmt.Errorf("DOCKER_HOST %q no longer matches a container on this daemon", self.ProxyHost)
+		}
+		self.Networks = nets
 		return self, nil
 	}
 	if self.ContainerID == "" {

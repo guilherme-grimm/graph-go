@@ -136,7 +136,7 @@ func (d *DockerDiscovery) Discover(ctx context.Context) ([]discovery.ServiceInfo
 
 	self, err := refreshSelf(ctx, d.client, d.self)
 	if err != nil {
-		d.logger.Warnw("docker: failed to refresh own networks, using the ones from startup", "container", truncateID(d.self.ContainerID), "err", err)
+		d.logger.Warnw("docker: failed to refresh own networks, using the ones from startup", "container", truncateID(d.self.ContainerID), "proxy", d.self.ProxyHost, "err", err)
 	}
 
 	found := make([]DiscoveredService, 0, len(res.Items))
