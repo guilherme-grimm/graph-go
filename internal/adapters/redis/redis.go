@@ -78,8 +78,10 @@ func (a *adapter) Discover() ([]nodes.Node, []edges.Edge, error) {
 	var allNodes []nodes.Node
 	var allEdges []edges.Edge
 
-	// Root node for this Redis instance
-	rootID := fmt.Sprintf("redis-%s", sanitizeID(a.addr))
+	// Root node for this Redis instance. IDs don't carry the address: a
+	// container IP changes on every recreate, and the registry qualifies
+	// IDs that collide across Redis servers (#71).
+	rootID := "redis"
 	allNodes = append(allNodes, nodes.Node{
 		Id:       rootID,
 		Type:     string(nodes.TypeDatabase),
@@ -107,7 +109,7 @@ func (a *adapter) Discover() ([]nodes.Node, []edges.Edge, error) {
 		dbName := parts[0]
 		dbMeta := parseKeyspaceInfo(parts[1])
 
-		nodeID := fmt.Sprintf("redis-%s-%s", sanitizeID(a.addr), dbName)
+		nodeID := fmt.Sprintf("redis-%s", dbName)
 		allNodes = append(allNodes, nodes.Node{
 			Id:       nodeID,
 			Type:     string(nodes.TypeDatabase),
@@ -118,7 +120,7 @@ func (a *adapter) Discover() ([]nodes.Node, []edges.Edge, error) {
 		})
 
 		allEdges = append(allEdges, edges.Edge{
-			Id:     fmt.Sprintf("redis-contains-%s-%s", sanitizeID(a.addr), dbName),
+			Id:     fmt.Sprintf("redis-contains-%s", dbName),
 			Source: rootID,
 			Target: nodeID,
 			Type:   "contains",
@@ -177,11 +179,6 @@ func (a *adapter) Close() error {
 		return a.client.Close()
 	}
 	return nil
-}
-
-// sanitizeID replaces characters unsuitable for node IDs.
-func sanitizeID(s string) string {
-	return strings.NewReplacer(":", "-", "/", "-").Replace(s)
 }
 
 // parseKeyspaceInfo parses "keys=4,expires=0,avg_ttl=0" into a map.
