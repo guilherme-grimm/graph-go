@@ -15,9 +15,13 @@ import (
 	"github.com/aws/aws-sdk-go-v2/credentials"
 	awss3 "github.com/aws/aws-sdk-go-v2/service/s3"
 
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"github.com/testcontainers/testcontainers-go"
 	"github.com/testcontainers/testcontainers-go/wait"
 	"go.uber.org/zap"
+	"go.uber.org/zap/zapcore"
+	"go.uber.org/zap/zaptest/observer"
 
 	"github.com/guilherme-grimm/graph-go/internal/adapters"
 	"github.com/guilherme-grimm/graph-go/internal/adapters/adaptertest"
@@ -162,4 +166,26 @@ func TestHealth_BucketCount(t *testing.T) {
 	if count < 2 {
 		t.Errorf("bucket_count = %d, want at least 2", count)
 	}
+}
+
+// #76: the SDK logs through the adapter's zap logger, not its own stderr one.
+func TestConnect_SDKLogsGoThroughZap(t *testing.T) {
+	core, logs := observer.New(zapcore.DebugLevel)
+	a := s3adapter.New(zap.New(core, zap.AddCaller()).Sugar())
+	require.NoError(t, a.Connect(testConfig))
+	defer a.Close()
+
+	// Ask the SDK to log this one request; it does so through the logger the
+	// client was configured with.
+	_, err := s3adapter.ClientOf(a).ListBuckets(context.Background(), &awss3.ListBucketsInput{},
+		func(o *awss3.Options) { o.ClientLogMode = aws.LogRequest })
+	require.NoError(t, err)
+
+	// Other SDK warnings (a bad Date header, say) could also arrive; pick the
+	// request log.
+	got := logs.FilterLoggerName("aws-sdk").FilterMessageSnippet("GET /").All()
+	require.NotEmpty(t, got, "SDK logs should reach zap")
+	assert.Equal(t, zapcore.DebugLevel, got[0].Level)
+	assert.Contains(t, got[0].Message, "GET /")
+	assert.False(t, got[0].Caller.Defined, "the bridge's own func is no useful caller")
 }
