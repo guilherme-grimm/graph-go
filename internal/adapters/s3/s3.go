@@ -9,6 +9,7 @@ import (
 	awsconfig "github.com/aws/aws-sdk-go-v2/config"
 	"github.com/aws/aws-sdk-go-v2/credentials"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
+	"github.com/aws/smithy-go/logging"
 	"go.uber.org/zap"
 
 	"github.com/guilherme-grimm/graph-go/internal/adapters"
@@ -40,7 +41,7 @@ func (a *adapter) Connect(config adapters.ConnectionConfig) error {
 	}
 
 	var opts []func(*awsconfig.LoadOptions) error
-	opts = append(opts, awsconfig.WithRegion(region))
+	opts = append(opts, awsconfig.WithRegion(region), awsconfig.WithLogger(sdkLogger(a.logger.Named("aws-sdk"))))
 
 	accessKey, _ := config["access_key_id"].(string)
 	secretKey, _ := config["secret_access_key"].(string)
@@ -72,6 +73,20 @@ func (a *adapter) Connect(config adapters.ConnectionConfig) error {
 	}
 
 	return nil
+}
+
+// sdkLogger routes the AWS SDK's logs, which it otherwise writes straight to
+// stderr, through zap: its warnings (e.g. "Response has no supported
+// checksum" from S3-compatible servers) at warn, the rest at debug.
+func sdkLogger(l *zap.SugaredLogger) logging.Logger {
+	l = l.WithOptions(zap.WithCaller(false)) // the caller would be this func
+	return logging.LoggerFunc(func(c logging.Classification, format string, v ...any) {
+		if c == logging.Warn {
+			l.Warnf(format, v...)
+			return
+		}
+		l.Debugf(format, v...)
+	})
 }
 
 func (a *adapter) Discover() ([]nodes.Node, []edges.Edge, error) {
