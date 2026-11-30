@@ -1,6 +1,7 @@
 package server
 
 import (
+	"io"
 	"strings"
 	"testing"
 	"time"
@@ -36,12 +37,23 @@ func TestProbeConnectionsReportsEachService(t *testing.T) {
 	assert.Regexp(t, `✓ assets\s+s3\s+connected`, report)
 }
 
-// hangingAdapter never returns from Connect until released, like a dead
+// hangingAdapter blocks in Connect or Discover until released, like a dead
 // host behind an adapter without its own timeout.
-type hangingAdapter struct{ release chan struct{} }
+type hangingAdapter struct {
+	release           chan struct{}
+	inConnect, inDisc bool
+}
 
-func (a *hangingAdapter) Connect(adapters.ConnectionConfig) error { <-a.release; return nil }
+func (a *hangingAdapter) Connect(adapters.ConnectionConfig) error {
+	if a.inConnect {
+		<-a.release
+	}
+	return nil
+}
 func (a *hangingAdapter) Discover() ([]nodes.Node, []edges.Edge, error) {
+	if a.inDisc {
+		<-a.release
+	}
 	return nil, nil, nil
 }
 func (a *hangingAdapter) Health() (adapters.HealthMetrics, error) { return nil, nil }
@@ -51,17 +63,31 @@ func TestProbeConnectionsTimesOut(t *testing.T) {
 	release := make(chan struct{})
 	t.Cleanup(func() { close(release) })
 	cat := adapters.NewCatalog(map[string]adapters.AdapterConstructor{
-		"postgres": func(*zap.SugaredLogger) adapters.Adapter { return &hangingAdapter{release: release} },
+		"elasticsearch": func(*zap.SugaredLogger) adapters.Adapter { return &hangingAdapter{release: release, inConnect: true} },
+		"postgres":      func(*zap.SugaredLogger) adapters.Adapter { return &hangingAdapter{release: release, inDisc: true} },
+		"s3":            func(*zap.SugaredLogger) adapters.Adapter { return &scriptedAdapter{} },
 	})
-	cfg := &config.Config{Connections: []config.ConnectionEntry{{Name: "db", Type: "postgres"}}}
 
-	var out strings.Builder
-	start := time.Now()
-	_, err := ProbeConnections(cfg, testLogger, cat, &out, 100*time.Millisecond)
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), "did not finish within 100ms")
-	assert.Less(t, time.Since(start), 2*time.Second, "a hung adapter must not hang the probe")
-	assert.Empty(t, out.String(), "no partial report")
+	t.Run("hung connect names the service", func(t *testing.T) {
+		cfg := &config.Config{Connections: []config.ConnectionEntry{
+			{Name: "search", Type: "elasticsearch"},
+			{Name: "assets", Type: "s3"},
+		}}
+		var out strings.Builder
+		start := time.Now()
+		_, err := ProbeConnections(cfg, testLogger, cat, &out, 100*time.Millisecond)
+		require.Error(t, err)
+		assert.Equal(t, "connection probe did not finish within 100ms; still connecting: search (elasticsearch)", err.Error())
+		assert.Less(t, time.Since(start), 2*time.Second, "a hung adapter must not hang the probe")
+		assert.Empty(t, out.String(), "no partial report")
+	})
+
+	t.Run("hung discover names the service", func(t *testing.T) {
+		cfg := &config.Config{Connections: []config.ConnectionEntry{{Name: "db", Type: "postgres"}}}
+		_, err := ProbeConnections(cfg, testLogger, cat, io.Discard, 100*time.Millisecond)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "still discovering: db (postgres)")
+	})
 }
 
 func TestProbeConnectionsNothingConfigured(t *testing.T) {

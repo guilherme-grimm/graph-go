@@ -62,6 +62,22 @@ connections:
 			want: []string{`(queue): unknown type "kafka"`},
 		},
 		{
+			name: "duplicate name names both entries",
+			body: `
+connections:
+  - name: cache
+    type: redis
+    uri: redis://a:6379
+  - name: db
+    type: postgres
+    dsn: postgres://localhost/db
+  - name: cache
+    type: redis
+    uri: redis://b:6379
+`,
+			want: []string{"connections[2] (cache): name already used by connections[0]"},
+		},
+		{
 			name: "unknown key is reported, not dropped",
 			body: `
 connections:
@@ -142,6 +158,24 @@ connections:
 			}
 		})
 	}
+}
+
+// serve has always kept one of two same-named entries; only Check (validate)
+// rejects them, so Load must keep accepting such a config.
+func TestLoadAcceptsDuplicateNames(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	require.NoError(t, os.WriteFile(path, []byte(`
+connections:
+  - name: cache
+    type: redis
+    uri: redis://a:6379
+  - name: cache
+    type: redis
+    uri: redis://b:6379
+`), 0o600))
+	cfg, err := config.Load(path)
+	require.NoError(t, err)
+	assert.Len(t, cfg.Connections, 2)
 }
 
 func TestCheckMissingFile(t *testing.T) {

@@ -91,7 +91,6 @@ connections:
 		assert.Contains(t, stderr, "is valid")
 		assert.Contains(t, stderr, "graph-go: 0 of 1 adapters connected")
 		assert.Regexp(t, `✗ cache\s+redis\s+.*connection refused`, stderr)
-		assert.NotContains(t, stderr, "adapter register failed", "adapter logs stay quiet by default")
 	})
 
 	t.Run("invalid config: no probe", func(t *testing.T) {

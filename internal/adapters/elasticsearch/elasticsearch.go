@@ -53,8 +53,11 @@ func (a *adapter) Connect(config adapters.ConnectionConfig) error {
 		return fmt.Errorf("elasticsearch: failed to create client: %w", err)
 	}
 
-	// Verify connectivity
-	res, err := client.Info()
+	// Verify connectivity. The client's default transport has no timeout, so
+	// a host that accepts but never answers would hang Connect.
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	res, err := client.Info(client.Info.WithContext(ctx))
 	if err != nil {
 		return fmt.Errorf("elasticsearch: failed to connect to %s: %w", endpoint, err)
 	}

@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"strings"
 	"time"
 
@@ -30,6 +31,9 @@ func newValidateCmd() *cobra.Command {
 		SilenceUsage: true,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			configPath, _ := cmd.Flags().GetString("config")
+			if connect && timeout <= 0 {
+				return errors.New("--timeout must be positive")
+			}
 			if err := runValidate(cmd, configPath); err != nil {
 				return err
 			}
@@ -73,9 +77,6 @@ func runValidate(cmd *cobra.Command, configPath string) error {
 
 // runConnectProbe probes the connections of an already validated config.
 func runConnectProbe(cmd *cobra.Command, configPath string, timeout time.Duration) error {
-	if timeout <= 0 {
-		return errors.New("--timeout must be positive")
-	}
 	cfg, err := config.Load(configPath)
 	if err != nil {
 		return err
@@ -85,9 +86,10 @@ func runConnectProbe(cmd *cobra.Command, configPath string, timeout time.Duratio
 		return err
 	}
 
-	// Adapter logs would repeat each ✗ line; show them only when asked for.
+	// Adapter logs would repeat each ✗ line; show them only when asked for,
+	// by the flag or by LOG_LEVEL (which only sets the flag's default).
 	logger := zap.NewNop().Sugar()
-	if f := cmd.Flag("log-level"); f != nil && f.Changed {
+	if f := cmd.Flag("log-level"); f != nil && (f.Changed || os.Getenv("LOG_LEVEL") != "") {
 		logFormat, _ := cmd.Flags().GetString("log-format")
 		if logger, err = logging.New(f.Value.String(), logFormat); err != nil {
 			return err
