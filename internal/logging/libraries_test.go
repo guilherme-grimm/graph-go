@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/go-sql-driver/mysql"
 	"github.com/redis/go-redis/v9"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -57,12 +58,39 @@ func TestRouteLibrariesKlog(t *testing.T) {
 	assert.Equal(t, "forbidden", got[1].ContextMap()["err"])
 }
 
-func TestRouteLibrariesMySQLBridge(t *testing.T) {
-	// The driver logs only mid-protocol failures, which need a misbehaving
-	// server to trigger; check the bridge it is handed instead.
-	core, logs := observer.New(zapcore.DebugLevel)
-	mysqlLogger{zap.New(core).Sugar()}.Print("packets.go:58: ", "unexpected EOF\n")
-	require.Equal(t, 1, logs.Len())
-	assert.Equal(t, "packets.go:58: unexpected EOF", logs.All()[0].Message)
-	assert.Equal(t, zapcore.DebugLevel, logs.All()[0].Level)
+func TestRouteLibrariesMySQL(t *testing.T) {
+	logs := observed(t)
+
+	// The driver copies its logger into each config it builds, which is what
+	// sql.Open does from a DSN; the driver itself logs only mid-protocol
+	// failures, which need a misbehaving server to trigger.
+	mysql.NewConfig().Logger.Print("packets.go:58: ", "unexpected EOF\n")
+
+	got := logs.FilterLoggerName("mysql").All()
+	require.Len(t, got, 1, "RouteLibraries installs the mysql logger")
+	assert.Equal(t, "packets.go:58: unexpected EOF", got[0].Message)
+	assert.Equal(t, zapcore.WarnLevel, got[0].Level, "the cause of 'invalid connection' must stay visible")
+}
+
+func TestRouteLibrariesKlogEdgeCases(t *testing.T) {
+	logs := observed(t)
+
+	klog.InfoS("dangling key", "k") // odd-length list
+	klog.Error("plain error")       // klog passes a nil error
+	klog.Background().WithValues("a", 1).WithName("x").Info("scoped")
+	klog.Flush()
+
+	assert.Empty(t, logs.FilterMessage("Ignored key without a value.").All(), "no stray zap error for an odd list")
+	got := logs.FilterLoggerName("client-go").All()
+	require.Len(t, got, 3)
+	assert.Equal(t, "(MISSING)", got[0].ContextMap()["k"])
+	assert.Equal(t, zapcore.WarnLevel, got[1].Level)
+	assert.NotContains(t, got[1].ContextMap(), "err", "no err key for a nil error")
+	scoped := logs.FilterMessage("scoped").All()
+	require.Len(t, scoped, 1)
+	assert.Equal(t, int64(1), scoped[0].ContextMap()["a"])
+	assert.Equal(t, "x", scoped[0].ContextMap()["logger"], "klogr passes names as a key")
+	for _, e := range logs.All() {
+		assert.False(t, e.Caller.Defined, "the bridge's own file is no useful caller")
+	}
 }
