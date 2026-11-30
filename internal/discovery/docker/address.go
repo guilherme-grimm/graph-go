@@ -3,6 +3,7 @@ package docker
 import (
 	"bufio"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -15,6 +16,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/containerd/errdefs"
 	"github.com/moby/moby/api/types/container"
 	"github.com/moby/moby/api/types/network"
 	"github.com/moby/moby/client"
@@ -33,11 +35,12 @@ type selfContext struct {
 	// Networks maps each network graph-go's container is attached to onto
 	// that network's gateway (the host, as seen from the container).
 	Networks map[string]netip.Addr
-	// ProxyHost is DOCKER_HOST's host name when it names a container on the
-	// daemon (a socket proxy) and graph-go's own container wasn't found:
-	// Networks are then the ones graph-go shares with it, re-derived on
-	// every pass.
-	ProxyHost string
+	// RemoteHost is DOCKER_HOST's host when it's a non-local host name and
+	// graph-go's own container wasn't found. Every pass then re-classifies
+	// it (classifyRemote): a container on the daemon (a socket proxy, whose
+	// networks graph-go shares), a foreign daemon, or unknown when the daemon
+	// can't be asked.
+	RemoteHost string
 	// Foreign is true when graph-go runs in a container the daemon doesn't
 	// know, e.g. a docker:dind box or a CI job reaching a dind service over
 	// DOCKER_HOST. Gateways and shared networks don't apply then.
@@ -354,19 +357,21 @@ func detectSelf(ctx context.Context, cli *client.Client, logger *zap.SugaredLogg
 	}
 
 	host, local := daemonLocation(cli.DaemonHost())
-	if !local {
-		nets, err := daemonContainerNetworks(ctx, cli, host)
-		if err != nil {
-			// Unknown: keep the in-container defaults (service names)
-			// rather than mistake a same-daemon proxy for a remote daemon.
-			logger.Warnw("docker: couldn't tell whether DOCKER_HOST is a container on this daemon, using service names", "host", host, "err", err)
-			return self
-		}
-		if len(nets) > 0 {
-			logger.Debugw("docker: DOCKER_HOST is a container on this daemon, sharing its networks", "host", host, "networks", sortedKeys(nets))
-			self.Networks = nets
-			self.ProxyHost = host
-			return self
+	if !local && host != "" {
+		if _, err := netip.ParseAddr(host); err != nil {
+			self.RemoteHost = host
+			classified, err := classifyRemote(ctx, cli, self)
+			if err != nil {
+				// Unknown: keep the in-container defaults (service names)
+				// rather than mistake a same-daemon proxy for a remote
+				// daemon; later passes ask again.
+				logger.Warnw("docker: couldn't tell whether DOCKER_HOST is a container on this daemon, using service names for now", "host", host, "err", err)
+				return self
+			}
+			if !classified.Foreign {
+				logger.Debugw("docker: DOCKER_HOST is a container on this daemon, sharing its networks", "host", host, "networks", sortedKeys(classified.Networks))
+			}
+			return classified
 		}
 	}
 	self.Foreign = true
@@ -399,12 +404,20 @@ func daemonContainerNetworks(ctx context.Context, cli *client.Client, host strin
 	}
 	// Ping already reached this host, but through an HTTP proxy its name
 	// may not resolve here: don't let the resolver's retries stall startup.
-	// A name that doesn't resolve here can't be a container graph-go shares
-	// a network with.
+	// A name that doesn't exist here can't be a container graph-go shares
+	// a network with (Docker's DNS would answer for it); a timeout or
+	// resolver failure says nothing, so the answer is unknown.
 	dnsCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	ips, err := net.DefaultResolver.LookupNetIP(dnsCtx, "ip4", host)
 	cancel()
-	if err != nil || len(ips) == 0 {
+	if err != nil {
+		var dnsErr *net.DNSError
+		if errors.As(err, &dnsErr) && dnsErr.IsNotFound {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("resolve %s: %w", host, err)
+	}
+	if len(ips) == 0 {
 		return nil, nil
 	}
 	apiCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
@@ -417,6 +430,9 @@ func daemonContainerNetworks(ctx context.Context, cli *client.Client, host strin
 	var inspectErr error
 	aliases := func(id, network string) []string {
 		res, err := cli.ContainerInspect(apiCtx, id, client.ContainerInspectOptions{})
+		if errdefs.IsNotFound(err) {
+			return nil // removed since the list
+		}
 		if err != nil {
 			inspectErr = fmt.Errorf("inspect %s: %w", truncateID(id), err)
 			return nil
@@ -527,10 +543,29 @@ func daemonLocation(daemonHost string) (host string, local bool) {
 	}
 }
 
+// classifyRemote decides, for an unidentified self whose DOCKER_HOST is the
+// host name self.RemoteHost, whether that names a container on the daemon
+// (graph-go then shares its networks) or the daemon is foreign. On error
+// self is returned unchanged.
+func classifyRemote(ctx context.Context, cli *client.Client, self selfContext) (selfContext, error) {
+	nets, err := daemonContainerNetworks(ctx, cli, self.RemoteHost)
+	if err != nil {
+		return self, err
+	}
+	out := selfContext{InContainer: true, RemoteHost: self.RemoteHost}
+	if len(nets) > 0 {
+		out.Networks = nets
+		return out, nil
+	}
+	out.Foreign = true
+	out.DaemonHost = self.RemoteHost
+	return out, nil
+}
+
 // refreshSelf re-reads the networks graph-go's container is attached to, so
 // a `docker network connect` after startup is picked up on the next
-// discovery pass. Behind a same-daemon proxy it re-derives the networks
-// shared with the proxy; on a foreign local daemon it re-reads graph-go's own
+// discovery pass. With a host-name DOCKER_HOST and no own container it
+// re-classifies the daemon (classifyRemote); on a foreign local daemon it re-reads graph-go's own
 // addresses instead. On error the given self is returned unchanged.
 func refreshSelf(ctx context.Context, cli *client.Client, self selfContext) (selfContext, error) {
 	if self.onForeignDaemon() && self.DaemonLocal {
@@ -541,16 +576,8 @@ func refreshSelf(ctx context.Context, cli *client.Client, self selfContext) (sel
 		self.LocalAddrs = addrs
 		return self, nil
 	}
-	if self.ProxyHost != "" {
-		nets, err := daemonContainerNetworks(ctx, cli, self.ProxyHost)
-		if err != nil {
-			return self, err
-		}
-		if len(nets) == 0 {
-			return self, fmt.Errorf("DOCKER_HOST %q no longer matches a container on this daemon", self.ProxyHost)
-		}
-		self.Networks = nets
-		return self, nil
+	if self.RemoteHost != "" {
+		return classifyRemote(ctx, cli, self)
 	}
 	if self.ContainerID == "" {
 		return self, nil
