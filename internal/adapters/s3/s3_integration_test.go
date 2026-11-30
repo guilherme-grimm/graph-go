@@ -181,7 +181,9 @@ func TestConnect_SDKLogsGoThroughZap(t *testing.T) {
 		func(o *awss3.Options) { o.ClientLogMode = aws.LogRequest })
 	require.NoError(t, err)
 
-	got := logs.FilterLoggerName("aws-sdk").All()
+	// Other SDK warnings (a bad Date header, say) could also arrive; pick the
+	// request log.
+	got := logs.FilterLoggerName("aws-sdk").FilterMessageSnippet("GET /").All()
 	require.NotEmpty(t, got, "SDK logs should reach zap")
 	assert.Equal(t, zapcore.DebugLevel, got[0].Level)
 	assert.Contains(t, got[0].Message, "GET /")

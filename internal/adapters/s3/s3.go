@@ -3,6 +3,7 @@ package s3
 import (
 	"context"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -81,11 +82,13 @@ func (a *adapter) Connect(config adapters.ConnectionConfig) error {
 func sdkLogger(l *zap.SugaredLogger) logging.Logger {
 	l = l.WithOptions(zap.WithCaller(false)) // the caller would be this func
 	return logging.LoggerFunc(func(c logging.Classification, format string, v ...any) {
+		// Request and response dumps end in blank lines.
+		msg := strings.TrimSpace(fmt.Sprintf(format, v...))
 		if c == logging.Warn {
-			l.Warnf(format, v...)
+			l.Warn(msg)
 			return
 		}
-		l.Debugf(format, v...)
+		l.Debug(msg)
 	})
 }
 
