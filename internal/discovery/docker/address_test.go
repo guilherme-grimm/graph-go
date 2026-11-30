@@ -148,10 +148,10 @@ func TestResolveAddress(t *testing.T) {
 			want: address{Host: "172.20.0.3", Port: 5432, Via: viaContainerIP},
 		},
 		{
-			name: "foreign local daemon, no networks, published on loopback: loopback",
+			name: "foreign local daemon, no networks, published on loopback: service name, 127.0.0.1 is our own",
 			in:   target("db", nil, binding{"127.0.0.1", "55432"}),
 			self: dind, goos: "linux",
-			want: address{Host: "127.0.0.1", Port: 55432, Via: viaPublishedPort},
+			want: address{Host: "db", Port: 5432, Via: viaServiceName},
 		},
 		{
 			// #69: a CI job reaching a dind service over DOCKER_HOST.
@@ -167,16 +167,16 @@ func TestResolveAddress(t *testing.T) {
 			want: address{Host: "10.0.0.5", Port: 32768, Via: viaPublishedPort},
 		},
 		{
-			name: "foreign remote daemon, published on its loopback only: unreachable, container IP",
+			name: "foreign remote daemon, published on its loopback only: unreachable, service name",
 			in:   target("db", map[string]string{"trader_default": "172.20.0.3"}, binding{"127.0.0.1", "32768"}),
 			self: ciJob, goos: "linux",
-			want: address{Host: "172.20.0.3", Port: 5432, Via: viaContainerIP},
+			want: address{Host: "db", Port: 5432, Via: viaServiceName},
 		},
 		{
-			name: "foreign remote daemon, published on IPv6 only: container IP",
+			name: "foreign remote daemon, published on IPv6 only: service name",
 			in:   target("db", map[string]string{"trader_default": "172.20.0.3"}, binding{"::", "32768"}),
 			self: ciJob, goos: "linux",
-			want: address{Host: "172.20.0.3", Port: 5432, Via: viaContainerIP},
+			want: address{Host: "db", Port: 5432, Via: viaServiceName},
 		},
 		{
 			// Review of #70: the alphabetically first network is isolated
@@ -187,10 +187,10 @@ func TestResolveAddress(t *testing.T) {
 			want: address{Host: "172.20.0.3", Port: 5432, Via: viaContainerIP},
 		},
 		{
-			name: "foreign local daemon, no subnet of ours, published everywhere: loopback",
+			name: "foreign local daemon, no subnet of ours, published everywhere: service name, not our loopback",
 			in:   target("db", map[string]string{"a_backend": "172.22.0.3"}, binding{"0.0.0.0", "55432"}),
 			self: mounted, goos: "linux",
-			want: address{Host: "127.0.0.1", Port: 55432, Via: viaPublishedPort},
+			want: address{Host: "db", Port: 5432, Via: viaServiceName},
 		},
 		{
 			name: "foreign local daemon, no subnet of ours, unpublished: service name",
@@ -233,10 +233,10 @@ func TestResolveAddress(t *testing.T) {
 			want: address{Host: "10.0.0.5", Port: 32768, Via: viaPublishedPort},
 		},
 		{
-			name: "foreign daemon, no usable host: container IP",
+			name: "foreign daemon, no usable host: service name, container IPs are unroutable",
 			in:   target("db", map[string]string{"trader_default": "172.20.0.3"}, binding{"0.0.0.0", "32768"}),
 			self: selfContext{InContainer: true, Foreign: true}, goos: "linux",
-			want: address{Host: "172.20.0.3", Port: 5432, Via: viaContainerIP},
+			want: address{Host: "db", Port: 5432, Via: viaServiceName},
 		},
 		{
 			name: "foreign daemon, nothing published, no networks: service name",
