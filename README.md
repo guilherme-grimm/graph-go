@@ -120,7 +120,7 @@ Open **http://localhost:8080**. Other platforms on the [Releases page](https://g
 | `graph-go demo` | Boot the seeded Docker Compose demo stack from the repository and stream its output in the foreground. |
 | `graph-go serve` | Start the HTTP server with auto-discovery and live updates (default - same as running with no args). Once the first discovery finishes it prints a ✓/✗ line per adapter to stderr, with what it found or why it failed (skipped with `--log-format json`). |
 | `graph-go scan` | Run discovery once and emit the graph to stdout. `--format json` (default) for piping into `jq` or CI checks; `mermaid`, `markdown` (Mermaid in a fenced block, renders on GitHub) or `dot` (Graphviz) for diagrams. `graph-go export` is an alias. |
-| `graph-go validate` | Check the config file and exit non-zero if it's invalid. Reports every missing field, unknown connection type, and unknown key (which `serve` silently ignores). No server is started. |
+| `graph-go validate` | Check the config file and exit non-zero if it's invalid. Reports every missing field, unknown connection type, and unknown key (which `serve` silently ignores). With `--connect`, also connects to every configured service and reports ✓/✗ per service like `serve`'s startup report, exiting non-zero if any fails (`--timeout`, default 60s, bounds the whole probe). No server is started. |
 | `graph-go mcp` | Serve the topology to AI agents over the Model Context Protocol (stdio). See [Use with AI agents (MCP)](#use-with-ai-agents-mcp). |
 | `graph-go version` | Print version, commit, and build date. |
 | `graph-go --health-check` | Hit local `/health` and exit `0`/`1`. Used by the container `HEALTHCHECK`; not for interactive use. |

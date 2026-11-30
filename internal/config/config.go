@@ -122,7 +122,27 @@ func Check(path string) ([]error, error) {
 		}
 	}
 
-	return append(problems, cfg.Problems()...), nil
+	problems = append(problems, cfg.Problems()...)
+	return append(problems, duplicateNames(cfg.Connections)...), nil
+}
+
+// duplicateNames reports connection names used more than once. Only Check
+// rejects them: serve keeps one of the entries (whichever registers last),
+// which is how it has always behaved, so Load stays lenient.
+func duplicateNames(conns []ConnectionEntry) []error {
+	first := map[string]int{}
+	var problems []error
+	for i, conn := range conns {
+		if conn.Name == "" {
+			continue
+		}
+		if j, ok := first[conn.Name]; ok {
+			problems = append(problems, fmt.Errorf("config: connections[%d] (%s): name already used by connections[%d]; serve would keep only one of them", i, conn.Name, j))
+			continue
+		}
+		first[conn.Name] = i
+	}
+	return problems
 }
 
 // hasContent reports whether a decoded document holds anything but null.

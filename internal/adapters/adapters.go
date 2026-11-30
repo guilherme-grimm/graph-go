@@ -59,6 +59,18 @@ func NewCatalog(ctors map[string]AdapterConstructor) Catalog {
 	return Catalog{ctors: owned}
 }
 
+// Wrap returns a Catalog whose adapters are passed through wrap as they are
+// built, e.g. to observe their calls. c itself is unchanged.
+func (c Catalog) Wrap(wrap func(connType string, a Adapter) Adapter) Catalog {
+	ctors := make(map[string]AdapterConstructor, len(c.ctors))
+	for connType, ctor := range c.ctors {
+		ctors[connType] = func(logger *zap.SugaredLogger) Adapter {
+			return wrap(connType, ctor(logger))
+		}
+	}
+	return Catalog{ctors: ctors}
+}
+
 // New creates a new adapter instance for the given connection type.
 func (c Catalog) New(connType string, logger *zap.SugaredLogger) (Adapter, error) {
 	ctor, ok := c.ctors[connType]
