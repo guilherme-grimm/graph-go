@@ -47,6 +47,8 @@ func target(service string, nets map[string]string, published ...binding) contai
 
 func TestResolveAddress(t *testing.T) {
 	host := selfContext{}
+	dind := selfContext{InContainer: true, DaemonHost: "127.0.0.1", DaemonLocal: true}
+	ciJob := selfContext{InContainer: true, DaemonHost: "docker"}
 	inNet := func(nets ...string) selfContext {
 		s := selfContext{InContainer: true, ContainerID: "self", Networks: map[string]netip.Addr{}}
 		for i, n := range nets {
@@ -133,10 +135,60 @@ func TestResolveAddress(t *testing.T) {
 			want: address{Host: "db", Port: 5432, Via: viaServiceName},
 		},
 		{
-			name: "in container, self not identified: service name, as before",
+			// #69: a docker:dind box, the daemon runs next to graph-go.
+			name: "foreign local daemon, published: container IP, routable from here",
 			in:   target("db", map[string]string{"trader_default": "172.20.0.3"}, binding{"0.0.0.0", "55432"}),
+			self: dind, goos: "linux",
+			want: address{Host: "172.20.0.3", Port: 5432, Via: viaContainerIP},
+		},
+		{
+			name: "foreign local daemon, no networks, published on loopback: loopback",
+			in:   target("db", nil, binding{"127.0.0.1", "55432"}),
+			self: dind, goos: "linux",
+			want: address{Host: "127.0.0.1", Port: 55432, Via: viaPublishedPort},
+		},
+		{
+			// #69: a CI job reaching a dind service over DOCKER_HOST.
+			name: "foreign remote daemon, published everywhere: daemon host",
+			in:   target("db", map[string]string{"trader_default": "172.20.0.3"}, binding{"0.0.0.0", "32768"}),
+			self: ciJob, goos: "linux",
+			want: address{Host: "docker", Port: 32768, Via: viaPublishedPort},
+		},
+		{
+			name: "foreign remote daemon, published on a specific IPv4: that IP",
+			in:   target("db", map[string]string{"trader_default": "172.20.0.3"}, binding{"10.0.0.5", "32768"}),
+			self: ciJob, goos: "linux",
+			want: address{Host: "10.0.0.5", Port: 32768, Via: viaPublishedPort},
+		},
+		{
+			name: "foreign remote daemon, published on its loopback only: unreachable, container IP",
+			in:   target("db", map[string]string{"trader_default": "172.20.0.3"}, binding{"127.0.0.1", "32768"}),
+			self: ciJob, goos: "linux",
+			want: address{Host: "172.20.0.3", Port: 5432, Via: viaContainerIP},
+		},
+		{
+			name: "foreign remote daemon, published on IPv6 only: container IP",
+			in:   target("db", map[string]string{"trader_default": "172.20.0.3"}, binding{"::", "32768"}),
+			self: ciJob, goos: "linux",
+			want: address{Host: "172.20.0.3", Port: 5432, Via: viaContainerIP},
+		},
+		{
+			name: "foreign daemon, no usable host: container IP",
+			in:   target("db", map[string]string{"trader_default": "172.20.0.3"}, binding{"0.0.0.0", "32768"}),
 			self: selfContext{InContainer: true}, goos: "linux",
+			want: address{Host: "172.20.0.3", Port: 5432, Via: viaContainerIP},
+		},
+		{
+			name: "foreign daemon, nothing published, no networks: service name",
+			in:   target("db", nil),
+			self: ciJob, goos: "linux",
 			want: address{Host: "db", Port: 5432, Via: viaServiceName},
+		},
+		{
+			name:   "foreign daemon, pinned network still wins",
+			in:     target("db", map[string]string{"trader_default": "172.20.0.3", "infra": "10.9.0.4"}, binding{"0.0.0.0", "32768"}),
+			pinned: "infra", self: ciJob, goos: "linux",
+			want: address{Host: "10.9.0.4", Port: 5432, Via: viaPinnedNetwork},
 		},
 		{
 			name:   "pinned network wins",
@@ -163,6 +215,33 @@ func TestResolveAddress_MultipleNetworksIsDeterministic(t *testing.T) {
 	in := target("", map[string]string{"zeta": "172.22.0.2", "alpha": "172.21.0.2", "mid": "172.23.0.2"})
 	for range 20 {
 		assert.Equal(t, "172.21.0.2", resolveAddress(in, 5432, "", selfContext{}, "linux").Host)
+	}
+}
+
+func TestDaemonLocation(t *testing.T) {
+	tests := []struct {
+		daemon    string
+		wantHost  string
+		wantLocal bool
+	}{
+		{"unix:///var/run/docker.sock", "127.0.0.1", true},
+		{"npipe:////./pipe/docker_engine", "127.0.0.1", true},
+		{"tcp://docker:2375", "docker", false},
+		{"tcp://10.0.0.5:2376", "10.0.0.5", false},
+		{"tcp://127.0.0.1:2375", "127.0.0.1", true},
+		{"tcp://localhost:2375", "127.0.0.1", true},
+		{"tcp://[::1]:2375", "127.0.0.1", true},
+		{"tcp://[::ffff:10.0.0.5]:2375", "10.0.0.5", false},
+		{"tcp://[fd00::5]:2375", "", false},
+		{"ssh://me@build-host", "build-host", false},
+		{"::not a url", "", false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.daemon, func(t *testing.T) {
+			host, local := daemonLocation(tt.daemon)
+			assert.Equal(t, tt.wantHost, host)
+			assert.Equal(t, tt.wantLocal, local)
+		})
 	}
 }
 

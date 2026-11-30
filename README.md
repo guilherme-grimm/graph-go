@@ -90,7 +90,7 @@ docker run -d -p 8080:8080 \
 
 Open **http://localhost:8080**. Auto-discovery handles Docker containers and (when a kubeconfig or in-cluster service account points at a reachable cluster) Kubernetes resources without any config file.
 
-> **Reaching your services.** graph-go connects to each container at an address that works from where it runs. From a container on the default bridge, as above, that means services with a published port (`ports:` in Compose). To reach unpublished ones too, attach graph-go to their network: add `--network <project>_default` (or `docker network connect <project>_default <graph-go container>` for several projects). The binary and `graph-go mcp` on a Linux host reach every container directly; on macOS and Windows (Docker Desktop) they reach published ports only.
+> **Reaching your services.** graph-go connects to each container at an address that works from where it runs. From a container on the default bridge, as above, that means services with a published port (`ports:` in Compose). To reach unpublished ones too, attach graph-go to their network: add `--network <project>_default` (or `docker network connect <project>_default <graph-go container>` for several projects). The binary and `graph-go mcp` on a Linux host reach every container directly; on macOS and Windows (Docker Desktop) they reach published ports only. In a container on another daemon, such as a CI job talking to `docker:dind` over `DOCKER_HOST`, graph-go reaches published ports on the `DOCKER_HOST` host.
 
 For services that live outside Docker/Kubernetes (remote databases, managed cloud services), mount a config file — see [Configuration](#configuration).
 

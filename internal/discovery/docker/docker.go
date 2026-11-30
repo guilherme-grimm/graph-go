@@ -104,6 +104,10 @@ func NewDockerDiscovery(cfg DockerDiscoveryConfig, logger *zap.SugaredLogger) (*
 
 	self := detectSelf(context.Background(), cli)
 	logger.Debugw("docker: graph-go location", "in_container", self.InContainer, "container", truncateID(self.ContainerID), "networks", sortedKeys(self.Networks))
+	if self.onForeignDaemon() {
+		logger.Infow("docker: graph-go's container isn't on this daemon, reaching containers through the daemon's host",
+			"daemon", cli.DaemonHost(), "host", self.DaemonHost, "local", self.DaemonLocal)
+	}
 
 	return &DockerDiscovery{client: cli, cfg: cfg, logger: logger, self: self}, nil
 }
