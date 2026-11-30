@@ -310,25 +310,41 @@ func TestDaemonLocation(t *testing.T) {
 func TestMatchDaemonContainer(t *testing.T) {
 	proxyIP := netip.MustParseAddr("172.25.0.2")
 	gw := netip.MustParseAddr("172.25.0.1")
-	ctr := func(name, service string, aliases []string, ip netip.Addr) container.Summary {
+	// What ContainerList returns: no aliases on the endpoint.
+	ctr := func(id, name, service string, ip netip.Addr) container.Summary {
 		return container.Summary{
+			ID:     id,
 			Names:  []string{"/" + name},
 			Labels: map[string]string{labelComposeService: service},
 			NetworkSettings: &container.NetworkSettingsSummary{Networks: map[string]*network.EndpointSettings{
-				"app_default": {IPAddress: ip, Gateway: gw, Aliases: aliases},
+				"app_default": {IPAddress: ip, Gateway: gw, IPPrefixLen: 16},
 			}},
 		}
 	}
+	// What ContainerInspect would add, keyed by container ID and network.
+	inspected := map[string][]string{"sockproxy/app_default": {"docker-proxy", "sockproxy"}}
+	var looked []string
+	aliases := func(id, network string) []string {
+		looked = append(looked, id+"/"+network)
+		return inspected[id+"/"+network]
+	}
+	match := func(host string, items ...container.Summary) map[string]netip.Addr {
+		return matchDaemonContainer(items, host, []netip.Addr{proxyIP}, aliases)
+	}
 	want := map[string]netip.Addr{"app_default": gw}
-	ips := []netip.Addr{proxyIP}
 
-	assert.Equal(t, want, matchDaemonContainer([]container.Summary{ctr("app-docker-proxy-1", "docker-proxy", nil, proxyIP)}, "docker-proxy", ips), "compose service")
-	assert.Equal(t, want, matchDaemonContainer([]container.Summary{ctr("proxy", "", nil, proxyIP)}, "proxy", ips), "container name")
-	assert.Equal(t, want, matchDaemonContainer([]container.Summary{ctr("x", "", []string{"docker"}, proxyIP)}, "docker", ips), "network alias")
-	assert.Empty(t, matchDaemonContainer([]container.Summary{ctr("docker", "", nil, netip.MustParseAddr("172.25.0.9"))}, "docker", ips), "name matches, IP doesn't")
+	assert.Equal(t, want, match("docker-proxy", ctr("c1", "app-docker-proxy-1", "docker-proxy", proxyIP)), "compose service")
+	assert.Equal(t, want, match("proxy", ctr("c2", "proxy", "", proxyIP)), "container name")
+	assert.Equal(t, want, match("Docker-Proxy.", ctr("c1", "app-docker-proxy-1", "docker-proxy", proxyIP)), "case and trailing dot")
+	assert.Equal(t, want, match("docker-proxy", ctr("sockproxy", "sockproxy", "", proxyIP)), "network alias, from inspect")
+	assert.Empty(t, match("docker", ctr("c3", "docker", "", netip.MustParseAddr("172.25.0.9"))), "name matches, IP doesn't")
 	// A dind's inner container reusing the CI service's IP isn't a match.
-	assert.Empty(t, matchDaemonContainer([]container.Summary{ctr("db", "db", nil, proxyIP)}, "docker", ips), "IP matches, name doesn't")
-	assert.Empty(t, matchDaemonContainer([]container.Summary{{Names: []string{"/docker"}}}, "docker", ips), "no network settings")
+	assert.Empty(t, match("docker", ctr("c4", "db", "db", proxyIP)), "IP matches, name doesn't")
+	assert.Empty(t, match("docker", container.Summary{Names: []string{"/docker"}}), "no network settings")
+
+	looked = nil
+	match("docker-proxy", ctr("c5", "other", "", netip.MustParseAddr("172.25.0.9")), ctr("c1", "x", "docker-proxy", proxyIP))
+	assert.Empty(t, looked, "inspect only for an IP match the list can't name")
 }
 
 func TestParseMountinfoContainerID(t *testing.T) {

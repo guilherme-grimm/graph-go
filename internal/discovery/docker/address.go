@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/moby/moby/api/types/container"
 	"github.com/moby/moby/api/types/network"
@@ -380,7 +381,10 @@ func detectSelf(ctx context.Context, cli *client.Client, logger *zap.SugaredLogg
 // at, when it runs on the daemon itself, and returns the networks graph-go
 // reaches it on, mapped onto their gateways. Both the name and the resolved
 // IP must match an endpoint: an IP alone could belong to a container inside
-// a remote dind whose subnet overlaps graph-go's.
+// a remote dind whose subnet overlaps graph-go's. So an IP-literal
+// DOCKER_HOST pointing at a same-daemon proxy isn't recognised, and since
+// there's no own container to re-inspect, networks found this way aren't
+// refreshed after startup.
 func daemonContainerNetworks(ctx context.Context, cli *client.Client, host string) map[string]netip.Addr {
 	if host == "" {
 		return nil
@@ -388,6 +392,10 @@ func daemonContainerNetworks(ctx context.Context, cli *client.Client, host strin
 	if _, err := netip.ParseAddr(host); err == nil {
 		return nil
 	}
+	// Ping already reached this host, but through an HTTP proxy its name
+	// may not resolve here: don't let the resolver's retries stall startup.
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
 	ips, err := net.DefaultResolver.LookupNetIP(ctx, "ip4", host)
 	if err != nil || len(ips) == 0 {
 		return nil
@@ -396,12 +404,31 @@ func daemonContainerNetworks(ctx context.Context, cli *client.Client, host strin
 	if err != nil {
 		return nil
 	}
-	return matchDaemonContainer(res.Items, host, ips)
+	// The list leaves network aliases out; only inspect has them.
+	aliases := func(id, network string) []string {
+		res, err := cli.ContainerInspect(ctx, id, client.ContainerInspectOptions{})
+		if err != nil || res.Container.NetworkSettings == nil {
+			return nil
+		}
+		ep := res.Container.NetworkSettings.Networks[network]
+		if ep == nil {
+			return nil
+		}
+		return append(slices.Clone(ep.Aliases), ep.DNSNames...)
+	}
+	return matchDaemonContainer(res.Items, host, ips, aliases)
 }
 
 // matchDaemonContainer returns the networks, mapped onto their gateways, on
-// which a container is known as host and has one of ips.
-func matchDaemonContainer(items []container.Summary, host string, ips []netip.Addr) map[string]netip.Addr {
+// which a running container has one of ips and is known as host: by its
+// Compose service, its name, or one of the endpoint's aliases (looked up
+// only for endpoints whose IP matches). Names compare like DNS: case
+// doesn't matter and a trailing dot is ignored.
+func matchDaemonContainer(items []container.Summary, host string, ips []netip.Addr, aliases func(id, network string) []string) map[string]netip.Addr {
+	host = strings.TrimSuffix(host, ".")
+	isHost := func(names []string) bool {
+		return slices.ContainsFunc(names, func(n string) bool { return strings.EqualFold(n, host) })
+	}
 	nets := map[string]netip.Addr{}
 	for _, ctr := range items {
 		if ctr.NetworkSettings == nil {
@@ -415,8 +442,7 @@ func matchDaemonContainer(items []container.Summary, host string, ips []netip.Ad
 			if ep == nil || !slices.Contains(ips, ep.IPAddress.Unmap()) {
 				continue
 			}
-			known := slices.Contains(names, host) || slices.Contains(ep.Aliases, host) || slices.Contains(ep.DNSNames, host)
-			if known {
+			if isHost(names) || isHost(aliases(ctr.ID, name)) {
 				nets[name] = ep.Gateway
 			}
 		}
