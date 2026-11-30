@@ -4,16 +4,19 @@ import (
 	"bufio"
 	"context"
 	"io"
+	"net"
 	"net/netip"
 	"net/url"
 	"os"
 	"regexp"
 	"slices"
 	"strconv"
+	"strings"
 
 	"github.com/moby/moby/api/types/container"
 	"github.com/moby/moby/api/types/network"
 	"github.com/moby/moby/client"
+	"go.uber.org/zap"
 )
 
 // selfContext describes where graph-go itself runs, so each container can be
@@ -28,22 +31,31 @@ type selfContext struct {
 	// Networks maps each network graph-go's container is attached to onto
 	// that network's gateway (the host, as seen from the container).
 	Networks map[string]netip.Addr
-	// DaemonHost and DaemonLocal say where the Docker daemon runs, for when
-	// graph-go is in a container the daemon doesn't know (see
-	// onForeignDaemon). DaemonHost is where its published ports are
-	// reached: DOCKER_HOST's host, or 127.0.0.1 when DaemonLocal. Empty
-	// when no IPv4 host can be used.
+	// Foreign is true when graph-go runs in a container the daemon doesn't
+	// know, e.g. a docker:dind box or a CI job reaching a dind service over
+	// DOCKER_HOST. Gateways and shared networks don't apply then.
+	Foreign bool
+	// DaemonHost and DaemonLocal say where the daemon runs, when Foreign.
+	// DaemonHost is where its published ports are reached: DOCKER_HOST's
+	// host, or 127.0.0.1 when DaemonLocal. Empty when no IPv4 host can be
+	// used.
 	DaemonHost string
-	// DaemonLocal is true when the daemon shares graph-go's network
-	// namespace: a unix socket, a named pipe or a loopback TCP address.
+	// DaemonLocal is true when DOCKER_HOST points into graph-go's own
+	// network namespace: a unix socket, a named pipe or a loopback TCP
+	// address. That's a dind box, but also a socket mounted from the host
+	// into a container detection failed to identify, so container IPs are
+	// checked against LocalAddrs rather than assumed routable.
 	DaemonLocal bool
+	// LocalAddrs are graph-go's own IPv4 interface addresses, read when
+	// Foreign and DaemonLocal and refreshed on every pass (a dind daemon
+	// creates bridges after graph-go starts).
+	LocalAddrs []netip.Addr
 }
 
 // onForeignDaemon reports whether graph-go runs in a container that isn't on
-// the daemon it talks to, e.g. a docker:dind box or a CI job reaching a dind
-// service over DOCKER_HOST. Gateways and shared networks don't apply then.
+// the daemon it talks to.
 func (s selfContext) onForeignDaemon() bool {
-	return s.InContainer && s.ContainerID == ""
+	return s.InContainer && s.Foreign
 }
 
 // address is where graph-go connects to reach a container's service.
@@ -134,39 +146,70 @@ func lastResortAddress(inspect container.InspectResponse, nets map[string]netip.
 }
 
 // foreignAddress resolves a container for graph-go running in a container
-// the daemon doesn't know. With a local daemon (a dind box) its bridge
-// networks live in graph-go's network namespace, so the container IP is
-// routable and comes first; it also works for a self that just couldn't be
-// identified but shares the target's network. With a remote daemon the
-// container IPs aren't routable, so a published port on the daemon host
-// comes first.
+// the daemon doesn't know.
+//
+// With a local daemon, a container IP comes first, but only on a network
+// whose subnet holds one of graph-go's own addresses: in a dind box that's
+// every bridge, since they live in graph-go's network namespace; with a
+// socket mounted into a container that couldn't be identified, only the
+// networks it shares with the target (other bridges are isolated). Then a
+// published port.
+//
+// With a remote daemon the container IPs aren't routable, so a published
+// port on the daemon's host comes first, then the container IP as a guess.
 func foreignAddress(inspect container.InspectResponse, nets map[string]netip.Addr, port uint16, self selfContext) (address, bool) {
-	ip, hasIP := firstNetworkIP(nets)
-	if self.DaemonLocal && hasIP {
-		return address{Host: ip.String(), Port: port, Via: viaContainerIP}, true
+	if self.DaemonLocal {
+		if ip, ok := reachableNetworkIP(inspect, self.LocalAddrs); ok {
+			return address{Host: ip.String(), Port: port, Via: viaContainerIP}, true
+		}
+		return daemonPublishedAddress(inspect, port, self)
 	}
 	if a, ok := daemonPublishedAddress(inspect, port, self); ok {
 		return a, true
 	}
-	if hasIP {
+	if ip, ok := firstNetworkIP(nets); ok {
 		return address{Host: ip.String(), Port: port, Via: viaContainerIP}, true
 	}
 	return address{}, false
 }
 
-// daemonPublishedAddress finds a host binding for port/tcp reachable on the
-// daemon's host: one bound everywhere via DaemonHost, one bound to a
-// specific IPv4 via that IP. A loopback binding is only reachable when the
-// daemon is local.
-func daemonPublishedAddress(inspect container.InspectResponse, port uint16, self selfContext) (address, bool) {
-	if self.DaemonHost == "" {
-		return address{}, false
+// reachableNetworkIP is the container's IPv4 address on the first network
+// (by name) whose subnet holds one of local.
+func reachableNetworkIP(inspect container.InspectResponse, local []netip.Addr) (netip.Addr, bool) {
+	if inspect.NetworkSettings == nil {
+		return netip.Addr{}, false
 	}
+	eps := inspect.NetworkSettings.Networks
+	for _, name := range sortedKeys(eps) {
+		ep := eps[name]
+		if ep == nil || !ep.IPAddress.Is4() || ep.IPPrefixLen <= 0 {
+			continue
+		}
+		subnet, err := ep.IPAddress.Prefix(ep.IPPrefixLen)
+		if err != nil {
+			continue
+		}
+		for _, a := range local {
+			if subnet.Contains(a) {
+				return ep.IPAddress, true
+			}
+		}
+	}
+	return netip.Addr{}, false
+}
+
+// daemonPublishedAddress finds a host binding for port/tcp reachable on the
+// daemon's host: one bound everywhere via DaemonHost (when known), one bound
+// to a specific IPv4 via that IP. A loopback binding is only reachable when
+// the daemon is local.
+func daemonPublishedAddress(inspect container.InspectResponse, port uint16, self selfContext) (address, bool) {
 	for _, b := range hostBindings(inspect, port) {
 		hostPort := b.port
 		switch {
 		case !b.ip.IsValid() || b.ip.IsUnspecified():
-			return address{Host: self.DaemonHost, Port: hostPort, Via: viaPublishedPort}, true
+			if self.DaemonHost != "" {
+				return address{Host: self.DaemonHost, Port: hostPort, Via: viaPublishedPort}, true
+			}
 		case b.ip.IsLoopback():
 			if self.DaemonLocal {
 				return address{Host: "127.0.0.1", Port: hostPort, Via: viaPublishedPort}, true
@@ -282,9 +325,11 @@ func sortedKeys[V any](m map[string]V) []string {
 
 // detectSelf works out whether graph-go runs in a container and, if so,
 // which one and on which networks. Failing to find the container on the
-// daemon is not an error: graph-go is then treated as on another daemon
+// daemon is not an error. If DOCKER_HOST points at a container on the daemon
+// (a socket proxy in the same Compose project), graph-go shares that
+// container's network; otherwise it's treated as on another daemon
 // (onForeignDaemon) and reaches containers through the daemon's host.
-func detectSelf(ctx context.Context, cli *client.Client) selfContext {
+func detectSelf(ctx context.Context, cli *client.Client, logger *zap.SugaredLogger) selfContext {
 	if !inContainer() {
 		return selfContext{}
 	}
@@ -303,23 +348,110 @@ func detectSelf(ctx context.Context, cli *client.Client) selfContext {
 	for _, id := range candidates {
 		res, err := cli.ContainerInspect(ctx, id, client.ContainerInspectOptions{})
 		if err != nil {
+			logger.Debugw("docker: own container not found under this ID", "id", truncateID(id), "err", err)
 			continue
 		}
 		self.ContainerID = res.Container.ID
 		self.Networks = selfNetworks(res.Container)
-		break
+		return self
 	}
-	if self.ContainerID == "" {
-		self.DaemonHost, self.DaemonLocal = daemonLocation(cli.DaemonHost())
+
+	host, local := daemonLocation(cli.DaemonHost())
+	if !local {
+		if nets := daemonContainerNetworks(ctx, cli, host); len(nets) > 0 {
+			logger.Debugw("docker: DOCKER_HOST is a container on this daemon, sharing its networks", "host", host, "networks", sortedKeys(nets))
+			self.Networks = nets
+			return self
+		}
+	}
+	self.Foreign = true
+	self.DaemonHost, self.DaemonLocal = host, local
+	if local {
+		addrs, err := interfaceAddrs()
+		if err != nil {
+			logger.Debugw("docker: failed to read own interface addresses", "err", err)
+		}
+		self.LocalAddrs = addrs
 	}
 	return self
+}
+
+// daemonContainerNetworks finds the container DOCKER_HOST's host name points
+// at, when it runs on the daemon itself, and returns the networks graph-go
+// reaches it on, mapped onto their gateways. Both the name and the resolved
+// IP must match an endpoint: an IP alone could belong to a container inside
+// a remote dind whose subnet overlaps graph-go's.
+func daemonContainerNetworks(ctx context.Context, cli *client.Client, host string) map[string]netip.Addr {
+	if host == "" {
+		return nil
+	}
+	if _, err := netip.ParseAddr(host); err == nil {
+		return nil
+	}
+	ips, err := net.DefaultResolver.LookupNetIP(ctx, "ip4", host)
+	if err != nil || len(ips) == 0 {
+		return nil
+	}
+	res, err := cli.ContainerList(ctx, client.ContainerListOptions{})
+	if err != nil {
+		return nil
+	}
+	return matchDaemonContainer(res.Items, host, ips)
+}
+
+// matchDaemonContainer returns the networks, mapped onto their gateways, on
+// which a container is known as host and has one of ips.
+func matchDaemonContainer(items []container.Summary, host string, ips []netip.Addr) map[string]netip.Addr {
+	nets := map[string]netip.Addr{}
+	for _, ctr := range items {
+		if ctr.NetworkSettings == nil {
+			continue
+		}
+		names := []string{ctr.Labels[labelComposeService]}
+		for _, n := range ctr.Names {
+			names = append(names, strings.TrimPrefix(n, "/"))
+		}
+		for name, ep := range ctr.NetworkSettings.Networks {
+			if ep == nil || !slices.Contains(ips, ep.IPAddress.Unmap()) {
+				continue
+			}
+			known := slices.Contains(names, host) || slices.Contains(ep.Aliases, host) || slices.Contains(ep.DNSNames, host)
+			if known {
+				nets[name] = ep.Gateway
+			}
+		}
+	}
+	return nets
+}
+
+// interfaceAddrs lists graph-go's own non-loopback IPv4 addresses.
+func interfaceAddrs() ([]netip.Addr, error) {
+	ifaddrs, err := net.InterfaceAddrs()
+	if err != nil {
+		return nil, err
+	}
+	var out []netip.Addr
+	for _, a := range ifaddrs {
+		ipnet, ok := a.(*net.IPNet)
+		if !ok {
+			continue
+		}
+		ip, ok := netip.AddrFromSlice(ipnet.IP)
+		if !ok {
+			continue
+		}
+		if ip = ip.Unmap(); ip.Is4() && !ip.IsLoopback() {
+			out = append(out, ip)
+		}
+	}
+	return out, nil
 }
 
 // daemonLocation turns a DOCKER_HOST-style daemon address into the host its
 // published ports are reached at, and whether the daemon shares graph-go's
 // network namespace. A unix socket or named pipe is local, as is a loopback
-// TCP address. A non-loopback IPv6 literal yields no host, since addresses
-// are formatted as plain host:port.
+// or unspecified TCP address. A non-loopback IPv6 literal yields no host,
+// since addresses are formatted as plain host:port.
 func daemonLocation(daemonHost string) (host string, local bool) {
 	u, err := url.Parse(daemonHost)
 	if err != nil {
@@ -333,7 +465,7 @@ func daemonLocation(daemonHost string) (host string, local bool) {
 	if h == "" {
 		return "", false
 	}
-	if h == "localhost" {
+	if strings.EqualFold(h, "localhost") {
 		return "127.0.0.1", true
 	}
 	ip, err := netip.ParseAddr(h)
@@ -342,7 +474,7 @@ func daemonLocation(daemonHost string) (host string, local bool) {
 	}
 	ip = ip.Unmap()
 	switch {
-	case ip.IsLoopback():
+	case ip.IsLoopback() || ip.IsUnspecified():
 		return "127.0.0.1", true
 	case ip.Is4():
 		return ip.String(), false
@@ -353,8 +485,17 @@ func daemonLocation(daemonHost string) (host string, local bool) {
 
 // refreshSelf re-reads the networks graph-go's container is attached to, so
 // a `docker network connect` after startup is picked up on the next
-// discovery pass. On error the given networks are returned unchanged.
+// discovery pass. On a foreign local daemon it re-reads graph-go's own
+// addresses instead. On error the given self is returned unchanged.
 func refreshSelf(ctx context.Context, cli *client.Client, self selfContext) (selfContext, error) {
+	if self.onForeignDaemon() && self.DaemonLocal {
+		addrs, err := interfaceAddrs()
+		if err != nil {
+			return self, err
+		}
+		self.LocalAddrs = addrs
+		return self, nil
+	}
 	if self.ContainerID == "" {
 		return self, nil
 	}

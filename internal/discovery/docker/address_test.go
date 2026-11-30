@@ -21,7 +21,7 @@ type binding struct {
 func target(service string, nets map[string]string, published ...binding) container.InspectResponse {
 	eps := map[string]*network.EndpointSettings{}
 	for name, ip := range nets {
-		eps[name] = &network.EndpointSettings{IPAddress: netip.MustParseAddr(ip)}
+		eps[name] = &network.EndpointSettings{IPAddress: netip.MustParseAddr(ip), IPPrefixLen: 16}
 	}
 	var bindings []network.PortBinding
 	for _, b := range published {
@@ -47,8 +47,14 @@ func target(service string, nets map[string]string, published ...binding) contai
 
 func TestResolveAddress(t *testing.T) {
 	host := selfContext{}
-	dind := selfContext{InContainer: true, DaemonHost: "127.0.0.1", DaemonLocal: true}
-	ciJob := selfContext{InContainer: true, DaemonHost: "docker"}
+	// A dind box: the daemon's bridges are interfaces of graph-go's own.
+	dind := selfContext{InContainer: true, Foreign: true, DaemonHost: "127.0.0.1", DaemonLocal: true,
+		LocalAddrs: []netip.Addr{netip.MustParseAddr("172.20.0.1"), netip.MustParseAddr("172.21.0.1")}}
+	// The host socket mounted into a container that wasn't identified,
+	// attached to trader_default only.
+	mounted := selfContext{InContainer: true, Foreign: true, DaemonHost: "127.0.0.1", DaemonLocal: true,
+		LocalAddrs: []netip.Addr{netip.MustParseAddr("172.20.0.9")}}
+	ciJob := selfContext{InContainer: true, Foreign: true, DaemonHost: "docker"}
 	inNet := func(nets ...string) selfContext {
 		s := selfContext{InContainer: true, ContainerID: "self", Networks: map[string]netip.Addr{}}
 		for i, n := range nets {
@@ -173,9 +179,63 @@ func TestResolveAddress(t *testing.T) {
 			want: address{Host: "172.20.0.3", Port: 5432, Via: viaContainerIP},
 		},
 		{
+			// Review of #70: the alphabetically first network is isolated
+			// from graph-go; the shared one is picked by subnet.
+			name: "foreign local daemon, mounted socket: IP on the network graph-go is on",
+			in:   target("db", map[string]string{"a_backend": "172.22.0.3", "trader_default": "172.20.0.3"}),
+			self: mounted, goos: "linux",
+			want: address{Host: "172.20.0.3", Port: 5432, Via: viaContainerIP},
+		},
+		{
+			name: "foreign local daemon, no subnet of ours, published everywhere: loopback",
+			in:   target("db", map[string]string{"a_backend": "172.22.0.3"}, binding{"0.0.0.0", "55432"}),
+			self: mounted, goos: "linux",
+			want: address{Host: "127.0.0.1", Port: 55432, Via: viaPublishedPort},
+		},
+		{
+			name: "foreign local daemon, no subnet of ours, unpublished: service name",
+			in:   target("db", map[string]string{"a_backend": "172.22.0.3"}),
+			self: mounted, goos: "linux",
+			want: address{Host: "db", Port: 5432, Via: viaServiceName},
+		},
+		{
+			name: "foreign remote daemon, loopback binding listed first: the wildcard one",
+			in:   target("db", map[string]string{"trader_default": "172.20.0.3"}, binding{"127.0.0.1", "32769"}, binding{"0.0.0.0", "32768"}),
+			self: ciJob, goos: "linux",
+			want: address{Host: "docker", Port: 32768, Via: viaPublishedPort},
+		},
+		{
+			// Review of #70: DOCKER_HOST is a socket proxy on this daemon, so
+			// detectSelf gives graph-go the proxy's network, not Foreign.
+			name: "in container via a proxy on this daemon: shared network as usual",
+			in:   target("db", map[string]string{"graph-go_default": "172.25.0.4"}, binding{"0.0.0.0", "55432"}),
+			self: selfContext{InContainer: true, Networks: map[string]netip.Addr{"graph-go_default": netip.MustParseAddr("172.25.0.1")}}, goos: "linux",
+			want: address{Host: "172.25.0.4", Port: 5432, Via: viaSharedNetwork},
+		},
+		{
+			name: "host, published on an IPv4-mapped address: unmapped",
+			in:   target("db", map[string]string{"trader_default": "172.20.0.3"}, binding{"::ffff:10.0.0.5", "55432"}),
+			self: host, goos: "linux",
+			want: address{Host: "10.0.0.5", Port: 55432, Via: viaPublishedPort},
+		},
+		{
+			name: "in container, published on the IPv4-mapped wildcard: via the gateway",
+			in:   target("db", map[string]string{"trader_default": "172.20.0.3"}, binding{"::ffff:0.0.0.0", "55432"}),
+			self: inNet("bridge"), goos: "linux",
+			want: address{Host: "172.30.0.1", Port: 55432, Via: viaPublishedPort},
+		},
+		{
+			// IPv6 DOCKER_HOST: no host for wildcard bindings, but a
+			// specific IPv4 binding names its own destination.
+			name: "foreign daemon, no usable host, published on a specific IPv4: that IP",
+			in:   target("db", map[string]string{"trader_default": "172.20.0.3"}, binding{"0.0.0.0", "32769"}, binding{"10.0.0.5", "32768"}),
+			self: selfContext{InContainer: true, Foreign: true}, goos: "linux",
+			want: address{Host: "10.0.0.5", Port: 32768, Via: viaPublishedPort},
+		},
+		{
 			name: "foreign daemon, no usable host: container IP",
 			in:   target("db", map[string]string{"trader_default": "172.20.0.3"}, binding{"0.0.0.0", "32768"}),
-			self: selfContext{InContainer: true}, goos: "linux",
+			self: selfContext{InContainer: true, Foreign: true}, goos: "linux",
 			want: address{Host: "172.20.0.3", Port: 5432, Via: viaContainerIP},
 		},
 		{
@@ -233,7 +293,9 @@ func TestDaemonLocation(t *testing.T) {
 		{"tcp://[::1]:2375", "127.0.0.1", true},
 		{"tcp://[::ffff:10.0.0.5]:2375", "10.0.0.5", false},
 		{"tcp://[fd00::5]:2375", "", false},
-		{"ssh://me@build-host", "build-host", false},
+		{"tcp://LOCALHOST:2375", "127.0.0.1", true},
+		{"tcp://0.0.0.0:2375", "127.0.0.1", true},
+		{"https://build-host:2376", "build-host", false},
 		{"::not a url", "", false},
 	}
 	for _, tt := range tests {
@@ -243,6 +305,30 @@ func TestDaemonLocation(t *testing.T) {
 			assert.Equal(t, tt.wantLocal, local)
 		})
 	}
+}
+
+func TestMatchDaemonContainer(t *testing.T) {
+	proxyIP := netip.MustParseAddr("172.25.0.2")
+	gw := netip.MustParseAddr("172.25.0.1")
+	ctr := func(name, service string, aliases []string, ip netip.Addr) container.Summary {
+		return container.Summary{
+			Names:  []string{"/" + name},
+			Labels: map[string]string{labelComposeService: service},
+			NetworkSettings: &container.NetworkSettingsSummary{Networks: map[string]*network.EndpointSettings{
+				"app_default": {IPAddress: ip, Gateway: gw, Aliases: aliases},
+			}},
+		}
+	}
+	want := map[string]netip.Addr{"app_default": gw}
+	ips := []netip.Addr{proxyIP}
+
+	assert.Equal(t, want, matchDaemonContainer([]container.Summary{ctr("app-docker-proxy-1", "docker-proxy", nil, proxyIP)}, "docker-proxy", ips), "compose service")
+	assert.Equal(t, want, matchDaemonContainer([]container.Summary{ctr("proxy", "", nil, proxyIP)}, "proxy", ips), "container name")
+	assert.Equal(t, want, matchDaemonContainer([]container.Summary{ctr("x", "", []string{"docker"}, proxyIP)}, "docker", ips), "network alias")
+	assert.Empty(t, matchDaemonContainer([]container.Summary{ctr("docker", "", nil, netip.MustParseAddr("172.25.0.9"))}, "docker", ips), "name matches, IP doesn't")
+	// A dind's inner container reusing the CI service's IP isn't a match.
+	assert.Empty(t, matchDaemonContainer([]container.Summary{ctr("db", "db", nil, proxyIP)}, "docker", ips), "IP matches, name doesn't")
+	assert.Empty(t, matchDaemonContainer([]container.Summary{{Names: []string{"/docker"}}}, "docker", ips), "no network settings")
 }
 
 func TestParseMountinfoContainerID(t *testing.T) {
