@@ -75,8 +75,10 @@ func (a *adapter) Discover() ([]nodes.Node, []edges.Edge, error) {
 	var allNodes []nodes.Node
 	var allEdges []edges.Edge
 
-	// Root node for this cluster
-	rootID := fmt.Sprintf("es-%s", sanitizeID(a.endpoint))
+	// Root node for this cluster. IDs don't carry the endpoint: a container
+	// IP changes on every recreate, and the registry qualifies IDs that
+	// collide across clusters (#71).
+	rootID := "es"
 	allNodes = append(allNodes, nodes.Node{
 		Id:       rootID,
 		Type:     string(nodes.TypeElasticsearch),
@@ -110,7 +112,7 @@ func (a *adapter) Discover() ([]nodes.Node, []edges.Edge, error) {
 			continue
 		}
 
-		nodeID := fmt.Sprintf("es-%s-%s", sanitizeID(a.endpoint), idx.Index)
+		nodeID := fmt.Sprintf("es-%s", idx.Index)
 		allNodes = append(allNodes, nodes.Node{
 			Id:     nodeID,
 			Type:   string(nodes.TypeIndex),
@@ -126,7 +128,7 @@ func (a *adapter) Discover() ([]nodes.Node, []edges.Edge, error) {
 		})
 
 		allEdges = append(allEdges, edges.Edge{
-			Id:     fmt.Sprintf("es-contains-%s-%s", sanitizeID(a.endpoint), idx.Index),
+			Id:     fmt.Sprintf("es-contains-%s", idx.Index),
 			Source: rootID,
 			Target: nodeID,
 			Type:   "contains",
@@ -197,10 +199,6 @@ type clusterHealth struct {
 	RelocatingShards    int    `json:"relocating_shards"`
 	UnassignedShards    int    `json:"unassigned_shards"`
 	ActivePrimaryShards int    `json:"active_primary_shards"`
-}
-
-func sanitizeID(s string) string {
-	return strings.NewReplacer(":", "-", "/", "-", ".", "-").Replace(s)
 }
 
 func mapIndexHealth(h string) string {

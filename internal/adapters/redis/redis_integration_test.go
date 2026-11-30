@@ -10,12 +10,16 @@ import (
 	"time"
 
 	goredis "github.com/redis/go-redis/v9"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	tcredis "github.com/testcontainers/testcontainers-go/modules/redis"
 	"go.uber.org/zap"
 
 	"github.com/guilherme-grimm/graph-go/internal/adapters"
 	"github.com/guilherme-grimm/graph-go/internal/adapters/adaptertest"
 	redisadapter "github.com/guilherme-grimm/graph-go/internal/adapters/redis"
+	"github.com/guilherme-grimm/graph-go/internal/graph/edges"
+	"github.com/guilherme-grimm/graph-go/internal/graph/nodes"
 )
 
 var (
@@ -139,4 +143,44 @@ func TestDiscover_KeyspaceMetadata(t *testing.T) {
 			t.Errorf("keyspace node %q missing \"expires\" in Metadata", n.Id)
 		}
 	}
+}
+
+// #71: IDs don't carry the address, which for a container is an IP that
+// changes on every recreate.
+func TestDiscover_IDsDontCarryTheAddress(t *testing.T) {
+	ns, es, err := testAdapter.Discover()
+	require.NoError(t, err)
+	assert.Subset(t, nodeIDs(ns), []string{"redis", "redis-db0", "redis-db1"})
+	assert.Subset(t, edgeIDs(es), []string{"redis-contains-db0", "redis-contains-db1"})
+
+	// The same server through the URI config path, at a differently
+	// spelled address when the container is local: same IDs.
+	host, _ := testConfig["host"].(string)
+	port, _ := testConfig["port"].(uint16)
+	if host == "localhost" {
+		host = "127.0.0.1"
+	}
+	other := redisadapter.New(zap.NewNop().Sugar())
+	require.NoError(t, other.Connect(adapters.ConnectionConfig{"uri": fmt.Sprintf("redis://%s:%d", host, port)}))
+	defer other.Close()
+	otherNodes, otherEdges, err := other.Discover()
+	require.NoError(t, err)
+	assert.ElementsMatch(t, nodeIDs(ns), nodeIDs(otherNodes))
+	assert.ElementsMatch(t, edgeIDs(es), edgeIDs(otherEdges))
+}
+
+func nodeIDs(ns []nodes.Node) []string {
+	ids := make([]string, 0, len(ns))
+	for _, n := range ns {
+		ids = append(ids, n.Id)
+	}
+	return ids
+}
+
+func edgeIDs(es []edges.Edge) []string {
+	ids := make([]string, 0, len(es))
+	for _, e := range es {
+		ids = append(ids, e.Id)
+	}
+	return ids
 }

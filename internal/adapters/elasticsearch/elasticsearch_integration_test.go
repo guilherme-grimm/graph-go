@@ -11,6 +11,8 @@ import (
 	"time"
 
 	es "github.com/elastic/go-elasticsearch/v8"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"github.com/testcontainers/testcontainers-go"
 	tcelastic "github.com/testcontainers/testcontainers-go/modules/elasticsearch"
 	"go.uber.org/zap"
@@ -32,8 +34,8 @@ func TestMain(m *testing.M) {
 	container, err := tcelastic.Run(ctx, "elasticsearch:8.12.0",
 		testcontainers.WithEnv(map[string]string{
 			"xpack.security.enabled":               "false",
-			"xpack.security.http.ssl.enabled":       "false",
-			"xpack.security.transport.ssl.enabled":   "false",
+			"xpack.security.http.ssl.enabled":      "false",
+			"xpack.security.transport.ssl.enabled": "false",
 		}),
 	)
 	if err != nil {
@@ -142,4 +144,20 @@ func TestHealth_ClusterMetrics(t *testing.T) {
 	if clusterStatus != "green" && clusterStatus != "yellow" {
 		t.Errorf("cluster_status = %q, want green or yellow", clusterStatus)
 	}
+}
+
+// #71: IDs don't carry the endpoint, which for a container is an IP that
+// changes on every recreate.
+func TestDiscover_IDsDontCarryTheEndpoint(t *testing.T) {
+	ns, es, err := testAdapter.Discover()
+	require.NoError(t, err)
+	var nodeIDs, edgeIDs []string
+	for _, n := range ns {
+		nodeIDs = append(nodeIDs, n.Id)
+	}
+	for _, e := range es {
+		edgeIDs = append(edgeIDs, e.Id)
+	}
+	assert.Subset(t, nodeIDs, []string{"es", "es-test-index-1", "es-test-index-2", "es-test-index-3"})
+	assert.Subset(t, edgeIDs, []string{"es-contains-test-index-1", "es-contains-test-index-2", "es-contains-test-index-3"})
 }
