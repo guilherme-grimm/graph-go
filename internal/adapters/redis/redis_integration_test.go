@@ -153,7 +153,8 @@ func TestDiscover_IDsDontCarryTheAddress(t *testing.T) {
 	assert.Subset(t, nodeIDs(ns), []string{"redis", "redis-db0", "redis-db1"})
 	assert.Subset(t, edgeIDs(es), []string{"redis-contains-db0", "redis-contains-db1"})
 
-	// The same server at a differently spelled address: same IDs.
+	// The same server through the URI config path, at a differently
+	// spelled address when the container is local: same IDs.
 	host, _ := testConfig["host"].(string)
 	port, _ := testConfig["port"].(uint16)
 	if host == "localhost" {
