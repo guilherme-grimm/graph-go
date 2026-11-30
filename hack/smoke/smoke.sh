@@ -124,6 +124,29 @@ else
 fi
 check_unique_ids host "$OUT/host.json"
 
+step "host: graph-go validate --connect"
+cache_port=$(docker compose -p ggsmoke-a -f "$COMPOSE_FILE" port cache 6379 | sed 's/.*://')
+cat >"$OUT/connect-ok.yaml" <<YAML
+connections:
+  - name: cache
+    type: redis
+    uri: redis://:smoke@127.0.0.1:${cache_port}
+YAML
+if "$BIN" validate --connect -c "$OUT/connect-ok.yaml" 2>"$OUT/connect-ok.txt" && grep -Eq '✓ cache +redis' "$OUT/connect-ok.txt"; then
+	pass "validate --connect: reachable cache ✓, exit 0"
+else
+	fail "validate --connect: reachable cache: $(tr '\n' ' ' <"$OUT/connect-ok.txt")"
+fi
+# Port 1 has no listener: the same config plus a dead service must fail.
+cp "$OUT/connect-ok.yaml" "$OUT/connect-bad.yaml"
+printf '  - name: dead\n    type: redis\n    uri: redis://127.0.0.1:1\n' >>"$OUT/connect-bad.yaml"
+if ! "$BIN" validate --connect -c "$OUT/connect-bad.yaml" 2>"$OUT/connect-bad.txt" &&
+	grep -q '1 of 2 adapters connected' "$OUT/connect-bad.txt" && grep -Eq '✗ dead +redis' "$OUT/connect-bad.txt"; then
+	pass "validate --connect: dead service ✗, exit non-zero"
+else
+	fail "validate --connect: dead service: $(tr '\n' ' ' <"$OUT/connect-bad.txt")"
+fi
+
 step "host: graph-go mcp"
 coproc MCP { "$BIN" mcp --log-level=error; }
 mcp_send() { printf '%s\n' "$1" >&"${MCP[1]}"; }

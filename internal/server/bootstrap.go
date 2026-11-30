@@ -54,15 +54,7 @@ func buildRegistry(cfg *config.Config, logger *zap.SugaredLogger, cat adapters.C
 
 	services := discoverAll(discoverers, logger)
 
-	yamlEntries := make([]discovery.YAMLEntry, len(cfg.Connections))
-	for i, entry := range cfg.Connections {
-		yamlEntries[i] = discovery.YAMLEntry{
-			Name:   entry.Name,
-			Type:   entry.Type,
-			Config: entry.ToConnectionConfig(),
-		}
-	}
-	svcSync := newServiceSync(reg, cat, yamlEntries, logger)
+	svcSync := newServiceSync(reg, cat, yamlEntries(cfg), logger)
 	initial := svcSync.apply(services, "")
 
 	cleanup := func() {
@@ -77,6 +69,20 @@ func buildRegistry(cfg *config.Config, logger *zap.SugaredLogger, cat adapters.C
 	}
 
 	return reg, discoverers, svcSync, initial, cleanup
+}
+
+// yamlEntries turns the config's connections into the entries a sync merges
+// over discovered services.
+func yamlEntries(cfg *config.Config) []discovery.YAMLEntry {
+	entries := make([]discovery.YAMLEntry, len(cfg.Connections))
+	for i, entry := range cfg.Connections {
+		entries[i] = discovery.YAMLEntry{
+			Name:   entry.Name,
+			Type:   entry.Type,
+			Config: entry.ToConnectionConfig(),
+		}
+	}
+	return entries
 }
 
 // discoverAll runs Discover() on every discoverer in parallel and returns
